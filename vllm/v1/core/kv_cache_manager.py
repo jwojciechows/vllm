@@ -683,6 +683,11 @@ class KVCacheManager:
             full_sequence_shortfall = (
                 required_blocks - self.block_pool.get_num_free_blocks()
             )
+            if full_sequence_shortfall > 0:
+                # Give up optional held decode states before refusing admission.
+                full_sequence_shortfall -= self.coordinator.release_decode_resume_holds(
+                    self.block_pool, full_sequence_shortfall
+                )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
                 return None
 
@@ -727,6 +732,14 @@ class KVCacheManager:
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
             deficit = max(deficit, full_sequence_shortfall)
+        if deficit > 0:
+            # Give up optional held decode states before making the caller wait
+            # or preempt. Releasing them evicts nothing, so pending hits are safe.
+            released = self.coordinator.release_decode_resume_holds(
+                self.block_pool, deficit
+            )
+            available_blocks += released
+            deficit -= released
         # Blocks taken by the hook could evict this request's untouched hits.
         if deficit > 0 and (
             self.reclaim_blocks is None

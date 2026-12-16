@@ -8114,3 +8114,144 @@ def test_kv_cache_manager_encapsulation_helpers():
     assert manager.get_num_free_blocks() == initial_free - 1
     manager.free_block_ids([fa_bid])
     assert manager.get_num_free_blocks() == initial_free
+
+
+def _decode_hold_setup(spec_types: list[str], decode_until: int, num_blocks: int = 200):
+    """One request with a 52-token prompt decoded to `decode_until` tokens under
+    sparse retention; block size 16, so decode crosses 64, 80, 96, ..."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, num_blocks, spec_types),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+    )
+    prompt = [i for i in range(3) for _ in range(block_size)] + [3] * 4
+    req = make_request("holder", prompt, block_size, sha256)
+    for chunk_end in (16, 32, 48, 52):
+        assert manager.allocate_slots(req, chunk_end - req.num_computed_tokens)
+        req.num_computed_tokens = chunk_end
+    _decode_to(manager, req, decode_until)
+    return manager, req
+
+
+def _decode_to(manager: KVCacheManager, req: Request, num_tokens: int) -> None:
+    while req.num_computed_tokens < num_tokens:
+        req.append_output_token_ids(1000 + req.num_computed_tokens)
+        assert manager.allocate_slots(req, 1) is not None
+        req.num_computed_tokens += 1
+
+
+def _admit_under_pressure(manager: KVCacheManager, spare: int):
+    """Take every free block but `spare`, then try to admit a 16-token request
+    that needs one block per group. Returns the result and the taken blocks."""
+    pool = manager.block_pool
+    taken = pool.get_new_blocks(pool.get_num_free_blocks() - spare)
+    waiter = make_request("waiter", [9] * 16, 16, sha256)
+    return manager.allocate_slots(waiter, 16), waiter, taken
+
+
+def _replay_hit(manager: KVCacheManager, req: Request) -> int:
+    follow_up = make_request("replay", list(req.all_token_ids) + [7] * 20, 16, sha256)
+    return manager.get_computed_blocks(follow_up)[1]
+
+
+@pytest.mark.parametrize("spec_types", [["full", "mamba"], ["full", "mamba", "mamba"]])
+def test_mamba_decode_hold_released_under_block_pressure(spec_types):
+    """A held decode state that retirement would already have freed is given
+    up, in every Mamba group, before an allocation fails."""
+    num_mamba = len(spec_types) - 1
+    manager, holder = _decode_hold_setup(spec_types, decode_until=70)
+    mamba_managers = manager.coordinator.single_type_managers[1:]
+    assert all(m._decode_resume_blocks["holder"] == 3 for m in mamba_managers)
+    assert all(m._reclaimable_decode_holds == {"holder": 3} for m in mamba_managers)
+
+    # One block short for the waiter without the held states.
+    blocks, waiter, taken = _admit_under_pressure(manager, spare=len(spec_types) - 1)
+    assert blocks is not None
+    for mamba_manager in mamba_managers:
+        assert "holder" not in mamba_manager._decode_resume_blocks
+        assert not mamba_manager._reclaimable_decode_holds
+        assert mamba_manager.req_to_blocks["holder"][3].is_null
+    assert manager.block_pool.get_num_free_blocks() == num_mamba - 1
+
+    # The holder keeps decoding and finishes; its replay never hits the
+    # dropped state at 64 (the pressure above also evicted the prompt boundary).
+    manager.block_pool.free_blocks(taken)
+    manager.free(waiter)
+    _decode_to(manager, holder, 75)
+    manager.free(holder)
+    assert _replay_hit(manager, holder) < 64
+    assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
+
+
+def test_mamba_decode_hold_kept_with_headroom_and_after_release():
+    """With free blocks the hold is untouched; after a release, the next
+    boundary crossed is held and cached on free as before."""
+    manager, holder = _decode_hold_setup(["full", "mamba"], decode_until=70)
+    mamba_manager = manager.coordinator.single_type_managers[1]
+    waiter = make_request("waiter", [9] * 16, 16, sha256)
+    assert manager.allocate_slots(waiter, 16) is not None
+    assert mamba_manager._decode_resume_blocks["holder"] == 3
+    manager.free(waiter)
+
+    blocks, waiter, taken = _admit_under_pressure(manager, spare=1)
+    assert blocks is not None and "holder" not in mamba_manager._decode_resume_blocks
+    manager.block_pool.free_blocks(taken)
+    manager.free(waiter)
+
+    # Crosses 80 and 96: block 5 holds the state at 96.
+    _decode_to(manager, holder, 100)
+    assert mamba_manager._decode_resume_blocks["holder"] == 5
+    manager.free(holder)
+    assert _replay_hit(manager, holder) == 96
+    assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
+
+
+def test_mamba_decode_hold_not_released_while_still_needed():
+    """At the boundary itself the held block is still the running state and
+    the source of the next state copy, so pressure must not take it."""
+    manager, holder = _decode_hold_setup(["full", "mamba"], decode_until=64)
+    mamba_manager = manager.coordinator.single_type_managers[1]
+    # One more step registers the hold on the processed-token basis.
+    holder.append_output_token_ids(2000)
+    assert manager.allocate_slots(holder, 1) is not None
+    assert mamba_manager._decode_resume_blocks["holder"] == 3
+    assert not mamba_manager._reclaimable_decode_holds
+
+    blocks, _, taken = _admit_under_pressure(manager, spare=1)
+    assert blocks is None
+    assert not mamba_manager.req_to_blocks["holder"][3].is_null
+    manager.block_pool.free_blocks(taken)
+
+
+def test_mamba_decode_hold_release_is_once_and_survives_abort():
+    """A released hold is not released or freed twice, and aborting the
+    holder afterwards leaks nothing."""
+    manager, holder = _decode_hold_setup(["full", "mamba"], decode_until=70)
+    coordinator = manager.coordinator
+    pool = manager.block_pool
+    free_before = pool.get_num_free_blocks()
+    assert coordinator.release_decode_resume_holds(pool, 1) == 1
+    assert coordinator.release_decode_resume_holds(pool, 1) == 0
+    assert pool.get_num_free_blocks() == free_before + 1
+
+    holder.status = RequestStatus.FINISHED_ABORTED
+    manager.free(holder)
+    assert all(block.ref_cnt == 0 for block in pool.blocks)
+    # Nothing was hashed for the dropped state.
+    assert _replay_hit(manager, holder) == 48
+
+
+def test_mamba_decode_hold_release_noop_for_dense_retention():
+    """Dense retention holds nothing, so there is nothing to release."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 200, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=None,
+    )
+    assert manager.coordinator.release_decode_resume_holds(manager.block_pool, 8) == 0

@@ -2180,10 +2180,9 @@ class MambaManager(SingleTypeKVCacheManager):
             self.last_state_block_idx: dict[str, int] = {}
             self._num_retired_blocks: dict[str, int] = {}
             self._decode_resume_blocks: dict[str, int] = {}
-            # Held decode states that plain retirement would already have
-            # freed, oldest first. They are optional: no forward or state copy
-            # reads them again, so they can be released to avoid a preemption.
-            self._reclaimable_decode_holds: dict[str, int] = {}
+            # Held decode states that only a later cache hit would read,
+            # oldest first; they can be released when blocks run out.
+            self.reclaimable_decode_holds: dict[str, int] = {}
             # The set of the requests that have been allocated blocks
             self._allocated_block_reqs: set[str] = set()
             # Block indices left holding a mid-block input state when a prefill
@@ -2409,27 +2408,23 @@ class MambaManager(SingleTypeKVCacheManager):
                 if blocks[last_state_block_idx] != self._null_block:
                     self.block_pool.free_blocks([blocks[last_state_block_idx]])
                     blocks[last_state_block_idx] = self._null_block
-            # Same processed-token test as the retirement above: once a token
-            # of the next block is processed, the held state has been copied
-            # forward and only a later cache hit could read it.
+            # Same test as the retirement above: the held state has been
+            # copied forward, so only a later cache hit could read it.
             held_idx = self._decode_resume_blocks.get(request_id)
             if (
                 held_idx is not None
                 and held_idx < cdiv(processed_computed_tokens, self.block_size) - 1
             ):
-                self._reclaimable_decode_holds[request_id] = held_idx
+                self.reclaimable_decode_holds[request_id] = held_idx
             else:
-                self._reclaimable_decode_holds.pop(request_id, None)
+                self.reclaimable_decode_holds.pop(request_id, None)
 
     def release_decode_resume_hold(self, request_id: str) -> bool:
-        """Free a request's held decode state if it is optional.
-
-        Called when an allocation would otherwise fail. The request keeps
-        running; a follow-up turn falls back to an earlier cached boundary.
-        """
+        """Free a request's held decode state if only a later cache hit
+        could read it. The request keeps running."""
         if not self.prefix_caching:
             return False
-        idx = self._reclaimable_decode_holds.pop(request_id, None)
+        idx = self.reclaimable_decode_holds.pop(request_id, None)
         if idx is None or self._decode_resume_blocks.get(request_id) != idx:
             return False
         blocks = self.req_to_blocks.get(request_id, [])
@@ -2828,7 +2823,7 @@ class MambaManager(SingleTypeKVCacheManager):
             self.last_state_block_idx.pop(request_id, None)
             self._num_retired_blocks.pop(request_id, None)
             self._decode_resume_blocks.pop(request_id, None)
-            self._reclaimable_decode_holds.pop(request_id, None)
+            self.reclaimable_decode_holds.pop(request_id, None)
             self._mid_block_states.pop(request_id, None)
             self._producer_partial_tail_reqs.pop(request_id, None)
             self._req_hit.pop(request_id, None)

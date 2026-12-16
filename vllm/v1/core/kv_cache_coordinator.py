@@ -423,34 +423,28 @@ class KVCacheCoordinator(ABC):
             blocks.extend(manager.pop_blocks_for_free(request.request_id))
         return blocks
 
-    def release_decode_resume_holds(
-        self, block_pool: BlockPool, num_blocks: int
-    ) -> int:
-        """Release optional held Mamba decode states until `block_pool` gains
-        `num_blocks` free blocks, oldest hold first.
-
-        A request's hold is released in every Mamba group together, since a
-        later hit needs the state of all of them. Returns the blocks gained.
-        """
+    def release_decode_resume_holds(self, num_blocks: int) -> int:
+        """Release optional held Mamba decode states, oldest first, until
+        `num_blocks` blocks are freed. Returns the number of blocks freed."""
         managers = [
             manager
             for manager in self.single_type_managers
             if isinstance(manager, MambaManager) and manager.keep_decode_resume_state
         ]
-        if num_blocks <= 0 or not managers:
-            return 0
-        free_before = block_pool.get_num_free_blocks()
+        pool = self.block_pool
+        free_before = pool.get_num_free_blocks()
         request_ids = dict.fromkeys(
             request_id
             for manager in managers
-            for request_id in manager._reclaimable_decode_holds
+            for request_id in manager.reclaimable_decode_holds
         )
         for request_id in request_ids:
+            if pool.get_num_free_blocks() - free_before >= num_blocks:
+                break
+            # A later hit needs every Mamba group's state: release them together.
             for manager in managers:
                 manager.release_decode_resume_hold(request_id)
-            if block_pool.get_num_free_blocks() - free_before >= num_blocks:
-                break
-        return block_pool.get_num_free_blocks() - free_before
+        return pool.get_num_free_blocks() - free_before
 
     def remove_skipped_blocks(
         self,
